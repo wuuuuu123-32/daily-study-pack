@@ -114,10 +114,15 @@ def check_minutes(day_dir, declared, effective):
     else:
         ok('合计配平：%s = %d 分钟' % (' + '.join(map(str, nums)), total))
 
-    if declared and total != declared:
-        bad('合计 %d 分钟 与 --minutes 声明的 %d 不一致' % (total, declared))
-    elif declared:
-        ok('合计与声明一致：%d 分钟' % total)
+    if declared:
+        if total != declared:
+            bad('合计 %d 分钟 与 --minutes 声明的 %d 不一致' % (total, declared))
+        else:
+            ok('合计与声明一致：%d 分钟' % total)
+    else:
+        # 2026-12-08 修：旧版 --minutes 不给就什么都不做也不说，汇总仍是绿的。
+        # 这是「没比对」不是「比对通过」。
+        skip('没有给 --minutes，无法核对「合计是否等于计划声称的时长」')
 
     if effective:
         cap = int(effective * 0.85)
@@ -156,6 +161,16 @@ def check_sections(day_dir):
         ok('节号唯一：%s' % ids)
 
     refs = set(int(x) for x in re.findall(r'第\s*(\d+)\s*节', text))
+    # 2026-12-08 修：旧版把标题自身也算进 refs（标题里就有「第 X 节」），
+    # 于是 refs-ids 恒为空，报「全部可解析（9 处）」—— 9 是标题数不是引用数。
+    # 现在先从 refs 里扣掉标题行上的节号，剩下的才是真引用。
+    title_ids = set()
+    for line in text.splitlines():
+        if re.match(r'^##\s*第\s*\d+\s*节', line.strip()):
+            m = re.match(r'^##\s*第\s*(\d+)\s*节', line.strip())
+            if m:
+                title_ids.add(int(m.group(1)))
+    refs -= title_ids
     missing = sorted(refs - set(ids))
     if missing:
         bad('讲义内部引用了不存在的节：%s' % missing)
@@ -263,8 +278,18 @@ def is_foreshadow(block):
     return any(k in block for k in FORESHADOW)
 
 
+def is_code_block(block):
+    """代码块（``` 围栏）不是「正文使用」——骨架图、时间线里随手写的术语
+    不该被当成首次真实使用而要求就地定义。2026-12-08 加。"""
+    s = block.lstrip()
+    if s.startswith('```') or s.startswith('~~~'):
+        return True
+    # 块内出现奇数个围栏 = 块被围栏切开，也算
+    return block.count('```') % 2 == 1
+
+
 SKIP = (is_heading, is_table, is_quote, is_enumerating,
-        is_exercise_list, is_foreshadow)
+        is_exercise_list, is_foreshadow, is_code_block)
 
 
 DEF_AFTER = ('是', '指', '即', '就是', '系', '表示', '意味着', '说的是',
@@ -327,8 +352,14 @@ def has_def(block, w):
         before = clean(block[max(0, m.start() - 20): m.start()])
         if any(before.endswith(v) for v in DEF_BEFORE):
             return True
-    if w in block and any(h in block for h in DEF_HINT):
-        return True
+    # 2026-12-08 收紧：旧版是 `w in block and any(h in block for h in DEF_HINT)` ——
+    # 块内任何位置出现「意思是/指的是」就判本块所有术语都有定义。
+    # 子代理 case28 实测：辨析列表里「否定就是全盘抛弃」让同一块里的「扬弃」也判成有定义。
+    # 现在要求定义措辞出现在术语附近（前后 120 字窗口内）。
+    for m in re.finditer(re.escape(w), block):
+        win = block[max(0, m.start() - 120): m.end() + 120]
+        if any(h in win for h in DEF_HINT):
+            return True
     if is_table_def_row(block, w):
         return True
     return False
@@ -424,7 +455,7 @@ def check_terms(day_dir, terms_file):
                 continue
             yield k, b
 
-    miss_hard, miss_soft = [], []
+    miss_hard, miss_soft, unused = [], [], []
     for w in must + soft:
         # 正文里第一次"真实使用"的块（表格/引用/清单不算使用）
         hit = next(first_real(body, w), None)
@@ -442,12 +473,19 @@ def check_terms(day_dir, terms_file):
             continue
         if w in raw:   # 确实出现过，但从没定义
             (miss_hard if w in must else miss_soft).append(w)
+        else:
+            # 2026-12-08 修：词表里登记了、正文一个字没写 → 旧版静默放行（case4）。
+            # 这不是「定义得不好」，是「这个知识点根本没讲」。必须报出来。
+            unused.append(w)
 
     if miss_hard:
         bad('正文首次使用处（本段及后两段）没有定义：%s' % '、'.join(miss_hard))
     if miss_soft:
         bad('允许预告式出现，但全文找不到定义：%s' % '、'.join(miss_soft))
-    if not miss_hard and not miss_soft:
+    if unused:
+        bad('terms.txt 登记了、但讲义正文里根本没出现：%s（要么补进讲义，要么从词表删掉）'
+            % '、'.join(unused))
+    if not miss_hard and not miss_soft and not unused:
         ok('术语首现全部有定义（硬 %d / 预告 %d）' % (len(must), len(soft)))
 
 
@@ -471,22 +509,35 @@ BLANK = re.compile(r'_{3,}')
 OPTION_LINE = re.compile(r'^\s*[*\-]?\s*[A-D]\s*[\.、．]', re.M)
 
 
+HEAD_LVL = re.compile(r'^(#+)')
+DECLARED = re.compile(r'[（(]\s*(\d+)\s*道')
+
+
 def count_questions(text):
     """返回 (单选数, 多选数)。
 
     按行扫描而不是正则截断：旧版用 `re.search(end_pat, rest)` 却没开 re.M，
     `^##` 永远匹配不到行首，段落从不截断，于是把后面的主观题、逐题解析全数进去。
+
+    ⚠️ 2026-12-08 修第四次（子代理实测 case2 / case8 / case14 暴露）：
+    旧版任何 `#+` 标题都会把 cur 置 None。单选段中间插一句 `### 小提示`，
+    后面 6 道题就全被丢掉 —— 题数从 10 变 4，答案核对跟着「自洽」通过，exit 0。
+    现在只有 `##`（章节级）及更高级标题才重置区段；`###` 以下的子标题
+    （小提示、逐题解析、解题思路）不改变当前区段。
     """
     single = multi = 0
     cur = None
     for line in text.splitlines():
-        if H_ANY.match(line):
+        h = HEAD_LVL.match(line)
+        if h:
+            lvl = len(h.group(1))
             if H_SINGLE.match(line):
                 cur = 's'
             elif H_MULTI.match(line):
                 cur = 'm'
-            else:
+            elif lvl <= 2:
                 cur = None
+            # lvl >= 3 且不是单选/多选 → 子标题，保持当前区段
             continue
         if cur and QNUM.match(line):
             if cur == 's':
@@ -496,23 +547,51 @@ def count_questions(text):
     return single, multi
 
 
+def declared_count(text, pat):
+    """从「### 一、单选题（10 道，每题 1 分）」里读出声明的题数；读不到返回 None。
+
+    为什么要读它：题数统计被任何内容打断都会变少，而变少之后答案核对自动「自洽」。
+    用标题自己声明的道数当交叉校验，打断就立刻暴露。
+    """
+    m = pat.search(text)
+    if not m:
+        return None
+    eol = text.find('\n', m.start())
+    head = text[m.start(): eol if eol >= 0 else len(text)]
+    d = DECLARED.search(head)
+    return int(d.group(1)) if d else None
+
+
 def count_answer_keys(text):
     """数答案文件里覆盖到的题号（去重）。
 
     答案文件的写法各家不同：表格 `| 1 | C |`、行首 `1. C`、逐题解析 `**第 3 题 → C**`。
-    逐种尝试，取命中最多的那一种，避免把「逐题解析」也算成一道题。
+    三种都扫、取并集 —— 取「命中最多的那一种」会漏：表格只列了部分题、
+    逐题解析列全了，取到表格就少算（子代理 case25 的成因之一）。
+
+    ⚠️ 2026-12-08 修：`第\\s*(\\d+)\\s*题` 原来没有行首锚定，会把正文里
+    「2024 单选第 1 题考过」这种引用也算成一道题的答案 —— 题号被凭空补位。
+    现在要求它出现在行首附近（行首 12 个字符以内），且该行不含「考过/真题/年」这类引用措辞。
     """
-    pats = [
-        re.compile(r'第\s*(\d+)\s*题'),          # **第 3 题 → C**
-        re.compile(r'^\s*\|\s*(\d+)\s*\|', re.M),  # | 1 | C |
-        re.compile(r'^\s*(\d+)\s*[\.、．]', re.M),   # 1. C
-    ]
-    best = set()
-    for pat in pats:
-        got = {int(x) for x in pat.findall(text)}
-        if len(got) > len(best):
-            best = got
-    return best
+    keys = set()
+
+    # ① **第 3 题 → C**  /  第 3 题：C  —— 必须在行首附近，且不是真题引用
+    for m in re.finditer(r'^[\s*>\-|]{0,12}第\s*(\d+)\s*题', text, re.M):
+        line_end = text.find('\n', m.start())
+        line = text[m.start(): line_end if line_end >= 0 else len(text)]
+        if re.search(r'(考过|真题|考到|原题)', line):
+            continue
+        keys.add(int(m.group(1)))
+
+    # ② 表格 | 1 | C | —— 只认第一列是纯数字、且第二列像选项的行
+    for m in re.finditer(r'^\s*\|\s*(\d+)\s*\|\s*([A-D]|对|错|√|×|正确|错误)\s*[\|｜]', text, re.M):
+        keys.add(int(m.group(1)))
+
+    # ③ 行首 1. C
+    for m in re.finditer(r'^\s*\*{0,2}(\d+)\s*[\.、．]\s*\*{0,2}\s*([A-D]|对|错)', text, re.M):
+        keys.add(int(m.group(1)))
+
+    return keys
 
 
 def split_answer_sections(text):
@@ -521,17 +600,31 @@ def split_answer_sections(text):
     为什么必须分段：单选与多选**各自从 1 编号**。若把两份答案的题号并成一个集合，
     单选第 7 题漏了答案、多选第 7 题在，并集里仍有 7 —— 缺题就被掩盖。
     分段后各数各的，才能发现「单选缺 7」。
+
+    ⚠️ 2026-12-08 修第五次（子代理 case29 暴露）：旧版遇到
+    「### 逐题解析」「## 三、错题归因表」「### 自评表」都不重置 cur，
+    于是自评表的 `| 8 |`、归因表的有序列表全被算进「多选段」，
+    其编号正好补上缺失的题号 —— 答案整段丢了还是绿的。
+    现在：任何 `##` 级标题都把 cur 置 None（= 离开该区段）；
+    `###` 级只有「逐题解析 / 解析 / 详解 / 答案」这类才算区段内的子标题。
     """
+    INNER = re.compile(r'(逐题|解析|详解|答案|参考答案|思路|提示|技巧|小结)')
     lines = text.splitlines()
     cur = None
     buf = {'s': [], 'm': []}
     for line in lines:
-        if H_ANY.match(line):
+        h = HEAD_LVL.match(line)
+        if h:
+            lvl = len(h.group(1))
             if H_SINGLE.match(line):
                 cur = 's'
             elif H_MULTI.match(line):
                 cur = 'm'
-            # 其它标题（如「### 逐题解析」「## 三、错题归因表」）不切换区段
+            elif lvl <= 2:
+                cur = None          # 章节级标题 → 离开答案区段
+            elif not INNER.search(line):
+                cur = None          # ### 级但不是解析类 → 也算离开
+            # ### 逐题解析 之类：保持当前区段
             continue
         if cur:
             buf[cur].append(line)
@@ -586,37 +679,50 @@ def check_alignment(day_dir):
         bad('习题题号数不出来（单选 %d / 多选 %d）：检查标题是否写成「### 单选题」、题号是否形如「**1.**」' % (s, m))
         return
 
-    # 先试分段核对（单选段对单选数、多选段对多选数）；分不出段就退回全文件并集
+    # 交叉校验：标题自己写了几道，实际数到几道。
+    # 题数变少会让答案核对自动「自洽」通过（少数的题当然都能对上），所以必须单独抓。
+    ds = declared_count(qt, H_SINGLE)
+    dm = declared_count(qt, H_MULTI)
+    mismatch = []
+    if ds is not None and ds != s:
+        mismatch.append('单选标题声明 %d 道，实际数到 %d 道' % (ds, s))
+    if dm is not None and dm != m:
+        mismatch.append('多选标题声明 %d 道，实际数到 %d 道' % (dm, m))
+    if mismatch:
+        bad('题数与标题声明不符：%s（题号是否被段内小标题打断？题号是否形如「**1.**」？）'
+            % '；'.join(mismatch))
+        return
+
+    # 分段核对（单选段对单选数、多选段对多选数）
     secs = split_answer_sections(at)
     ks = count_answer_keys(secs['s']) if secs['s'].strip() else set()
     km = count_answer_keys(secs['m']) if secs['m'].strip() else set()
 
-    if ks and km:
-        miss_s = sorted(set(range(1, s + 1)) - ks)
-        miss_m = sorted(set(range(1, m + 1)) - km)
-        if miss_s or miss_m:
-            parts = []
-            if miss_s:
-                parts.append('单选缺 %s' % '、'.join(str(x) for x in miss_s[:12]))
-            if miss_m:
-                parts.append('多选缺 %s' % '、'.join(str(x) for x in miss_m[:12]))
-            bad('答案缺题号：%s（习题：单选 %d / 多选 %d）' % ('；'.join(parts), s, m))
-        else:
-            ok('单选 %d 题 / 多选 %d 题，两段答案各自覆盖 1 到各自题数' % (s, m))
+    # 2026-12-08 修第六次：旧版 `if ks and km:` 任一为空就退并集兜底，
+    # 而并集用 range(1, max(s,m)+1) —— 多选答案整段丢失仍报「覆盖 1 到 10」（case23）。
+    # 现在两段都必须存在；缺哪段就判哪段，并集只作为提示，不作为通过依据。
+    if not ks or not km:
+        lack = []
+        if not ks:
+            lack.append('单选段（应有 %d 题）' % s)
+        if not km:
+            lack.append('多选段（应有 %d 题）' % m)
+        bad('答案缺整段：%s —— 找不到「## 一、单选题答案」「## 二、多选题答案」这类分段标题，'
+            '或该段里一个题号都没有。无法分段就不能核对题号，请把答案按单选/多选分成两段'
+            % '、'.join(lack))
         return
 
-    # 分不出段（答案没写「单选/多选」标题）→ 并集兜底，至少保证题数对得上
-    keys = count_answer_keys(at)
-    if not keys:
-        bad('答案里一个题号都没数出来（应有单选 %d / 多选 %d）：检查答案是否按「第 N 题」或「N.」标注' % (s, m))
-        return
-    need = set(range(1, max(s, m) + 1))
-    missing = sorted(need - keys)
-    if missing:
-        bad('答案缺题号：%s（习题：单选 %d / 多选 %d；答案未分单选/多选段，按并集核对）'
-            % ('、'.join(str(x) for x in missing[:12]) + ('…' if len(missing) > 12 else ''), s, m))
+    miss_s = sorted(set(range(1, s + 1)) - ks)
+    miss_m = sorted(set(range(1, m + 1)) - km)
+    if miss_s or miss_m:
+        parts = []
+        if miss_s:
+            parts.append('单选缺 %s' % '、'.join(str(x) for x in miss_s[:12]))
+        if miss_m:
+            parts.append('多选缺 %s' % '、'.join(str(x) for x in miss_m[:12]))
+        bad('答案缺题号：%s（习题：单选 %d / 多选 %d）' % ('；'.join(parts), s, m))
     else:
-        ok('单选 %d 题 / 多选 %d 题，答案覆盖 1 到 %d（未分段的并集核对）' % (s, m, max(s, m)))
+        ok('单选 %d 题 / 多选 %d 题，两段答案各自覆盖 1 到各自题数' % (s, m))
 
 
 def _find_tool(name):
