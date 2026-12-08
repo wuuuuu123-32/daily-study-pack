@@ -1,0 +1,10 @@
+# 运行期产物
+out/
+build/
+.tmp/
+preview/
+node_modules/
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
